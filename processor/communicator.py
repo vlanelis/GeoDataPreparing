@@ -52,6 +52,7 @@ class AbstractProcessor:
 
     def reproject_one(self, file_input, file_output):
         with rasterio.open(file_input) as src:
+            nodata = src.nodata if src.nodata is not None else 0.
             dst_transform, dst_width, dst_height = calculate_default_transform(
                 src.crs,
                 self.crs,
@@ -65,7 +66,8 @@ class AbstractProcessor:
             dst_kwargs.update({"crs": self.crs,
                                "transform": dst_transform,
                                "width": dst_width,
-                               "height": dst_height})
+                               "height": dst_height,
+                               "nodata": nodata})
             with rasterio.open(file_output, "w", **dst_kwargs) as dst:
                 for i in range(1, src.count + 1):
                     reproject(
@@ -73,8 +75,10 @@ class AbstractProcessor:
                         destination=rasterio.band(dst, i),
                         src_transform=src.transform,
                         src_crs=src.crs,
+                        src_nodata=nodata,
                         dst_transform=dst_transform,
                         dst_crs=self.crs,
+                        dst_nodata=nodata,
                         resampling=Resampling.bilinear)
 
     def process_file(self, file_path: str, output_directory_path: str, date: str) -> None:
@@ -95,7 +99,12 @@ class AbstractProcessor:
                     except ValueError:
                         self.callback(f"Field {field_name} is not presented in {file_path}", callback_type="error")
                         continue
-                    x_points, y_points = np.where(~out_image.mask)
+
+                    valid_mask = ~out_image.mask
+                    if src.nodata is not None:
+                        valid_mask = valid_mask & (out_image != src.nodata)
+
+                    x_points, y_points = np.where(valid_mask)
                     x_coords, y_coords = rasterio.transform.xy(out_transform, x_points, y_points)
                     data = np.array([np.round(x_coords, 6), np.round(y_coords, 6), out_image.compressed()]).T
                     df = pd.DataFrame(data, columns=["x", "y", date])
@@ -152,10 +161,13 @@ class AbstractProcessor:
                 return None
             with rasterio.open(path) as dataset:
                 data = dataset.read(1).astype("float32")
+                if dataset.nodata is not None:
+                    data = np.where(data == dataset.nodata, np.nan, data)
                 meta = dataset.meta.copy()
             variables[var] = data
         meta["driver"] = "GTiff"
         meta["dtype"] = "float32"
+        meta["nodata"] = np.nan
         with np.errstate(divide='ignore'):
             data = eval(formula, {"__builtins__": {'__import__': __import__}}, variables)
 
